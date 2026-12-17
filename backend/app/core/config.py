@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     ai_service_url: str = "http://localhost:8002"
     ai_confidence_threshold: float = 0.5
 
+    environment: str = "development"
+    enable_mock_emails: bool | None = None
+
     # SMTP Configuration for Real Emails
     smtp_host: str | None = None
     smtp_port: int = 587
@@ -26,6 +29,13 @@ class Settings(BaseSettings):
     smtp_password: str | None = None
     smtp_from_email: str | None = None
 
+    @property
+    def mock_emails_enabled(self) -> bool:
+        return (
+            self.enable_mock_emails
+            if self.enable_mock_emails is not None
+            else (self.environment.lower() != "production")
+        )
 
 
 @lru_cache

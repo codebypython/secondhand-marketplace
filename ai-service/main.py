@@ -1,9 +1,9 @@
-import os
 import logging
-from typing import List
-from fastapi import FastAPI, File, UploadFile, HTTPException
+import os
+from typing import NamedTuple
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-import numpy as np
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -25,16 +25,6 @@ app.add_middleware(
 MODEL_PATH = os.getenv("YOLO_MODEL_PATH", "models/yolov8n.pt")
 CONFIDENCE_THRESHOLD = float(os.getenv("AI_CONFIDENCE_THRESHOLD", "0.5"))
 model = None
-
-# Mapping standard coco classes to marketplace categories & prohibited labels
-# coco dataset class indices:
-# 1: bicycle, 2: car, 3: motorcycle, 5: bus, 7: truck -> Xe cộ & Phụ kiện
-# 24: backpack, 26: handbag, 27: tie, 28: suitcase -> Thời trang
-# 39: bottle, 40: wine glass -> alcohol (prohibited)
-# 43: knife -> weapon (prohibited)
-# 56: chair, 57: couch, 59: bed, 60: dining table -> Nội thất
-# 62: tv, 63: laptop, 65: mouse, 66: keyboard, 67: cell phone -> Điện tử
-# 73: book -> Sách & Học liệu
 
 COCO_TO_MARKETPLACE = {
     1: ("Xe cộ & Phụ kiện", "xe-co-phu-kien"),
@@ -64,171 +54,175 @@ PROHIBITED_CLASSES = {
     43: ("weapon", "Vũ khí/Dao kéo nguy hiểm"),
 }
 
+
+class CategoryRule(NamedTuple):
+    primary_class: str
+    category_name: str
+    category_slug: str
+    confidence: float
+    keywords: tuple[str, ...]
+    prohibited_reason: str = ""
+
+
+# First match wins. Prohibited categories must precede ordinary categories.
+CATEGORY_RULES = (
+    CategoryRule(
+        "weapon",
+        "Sản phẩm cấm",
+        "prohibited",
+        0.95,
+        ("weapon", "gun", "knife", "pistol", " kiếm", "dao", "sung"),
+        "Vũ khí/Dao kéo nguy hiểm (Phát hiện bởi AI)",
+    ),
+    CategoryRule(
+        "drugs",
+        "Sản phẩm cấm",
+        "prohibited",
+        0.92,
+        ("drugs", "marijuana", "ecstasy", "cocaine", "cannabis", "ma tuy", "can sa"),
+        "Chất cấm/Chất gây nghiện (Phát hiện bởi AI)",
+    ),
+    CategoryRule(
+        "alcohol",
+        "Sản phẩm cấm",
+        "prohibited",
+        0.89,
+        ("alcohol", "wine", "beer", "liquor", "whiskey", "rượu", "bia"),
+        "Đồ uống có cồn/Rượu bia (Phát hiện bởi AI)",
+    ),
+    CategoryRule(
+        "electronics",
+        "Điện tử",
+        "dien-tu",
+        0.94,
+        (
+            "phone", "iphone", "samsung", "ipad", "laptop", "macbook",
+            "computer", "keyboard", "mouse", "monitor", "display",
+        ),
+    ),
+    CategoryRule(
+        "fashion",
+        "Thời trang",
+        "thoi-trang",
+        0.88,
+        (
+            "shirt", "tshirt", "dress", "skirt", "pants", "jeans",
+            "shoes", "jacket", "ao ", "quan ", "vay ",
+        ),
+    ),
+    CategoryRule(
+        "home_appliances",
+        "Đồ gia dụng",
+        "do-gia-dung",
+        0.85,
+        (
+            "pot", "pan", "cooker", "blender", "vacuum", "fridge",
+            "fan", "quat ", "noi ", "chao ",
+        ),
+    ),
+    CategoryRule(
+        "books",
+        "Sách & Học liệu",
+        "sach-hoc-lieu",
+        0.91,
+        ("book", "novel", "textbook", "dictionary", "sach ", "vo ", "truyen "),
+    ),
+    CategoryRule(
+        "vehicles",
+        "Xe cộ & Phụ kiện",
+        "xe-co-phu-kien",
+        0.93,
+        ("bike", "bicycle", "motorcycle", "helmet", "car", "xe ", "mu bao hiem"),
+    ),
+    CategoryRule(
+        "baby",
+        "Đồ trẻ em",
+        "do-tre-em",
+        0.87,
+        ("toy", "scooter", "lego", "diaper", "stroller", "do choi", "bim "),
+    ),
+    CategoryRule(
+        "sports",
+        "Thể thao",
+        "the-thao",
+        0.86,
+        ("racket", "bat", "ball", "gym", "dumbbells", "yoga", "vot ", "tạ", "thảm"),
+    ),
+    CategoryRule(
+        "photography",
+        "Nhiếp ảnh",
+        "nhiep-anh",
+        0.92,
+        ("camera", "lens", "tripod", "may anh", "ong kinh"),
+    ),
+    CategoryRule(
+        "gaming",
+        "Gaming",
+        "gaming",
+        0.90,
+        ("ps5", "nintendo", "xbox", "switch", "controller", "gaming", "game"),
+    ),
+    CategoryRule(
+        "furniture",
+        "Nội thất",
+        "noi-that",
+        0.89,
+        ("sofa", "chair", "table", "bed", "closet", "desk", "ghe ", "ban ", "giuong"),
+    ),
+)
+
+DEFAULT_CATEGORY_RULE = CategoryRule(
+    "other", "Điện tử", "dien-tu", 0.60, (),
+)
+
+
 def get_model():
-    """Lazy-load YOLO model with fallback."""
+    """Lazy-load optional ML dependencies and cache the model or mock mode."""
     global model
-    if model is None:
-        if not os.path.exists(MODEL_PATH):
-            logger.warning(f"YOLO model not found at {MODEL_PATH}. Using mock mode.")
-            model = "mock"
-        else:
-            try:
-                from ultralytics import YOLO
-                model = YOLO(MODEL_PATH)
-                logger.info(f"Loaded YOLO model from {MODEL_PATH}")
-            except Exception as e:
-                logger.warning(f"Failed to load YOLO model: {e}. Using mock mode.")
-                model = "mock"
+
+    if model is not None:
+        return model
+
+    if not os.path.exists(MODEL_PATH):
+        logger.warning("YOLO model not found at %s. Using mock mode.", MODEL_PATH)
+        model = "mock"
+        return model
+
+    try:
+        # Validate all inference dependencies before enabling real inference.
+        import cv2  # noqa: F401
+        import numpy  # noqa: F401
+        from ultralytics import YOLO
+
+        model = YOLO(MODEL_PATH)
+        logger.info("Loaded YOLO model from %s", MODEL_PATH)
+    except Exception as exc:
+        logger.warning("Failed to load YOLO model: %s. Using mock mode.", exc)
+        model = "mock"
+
     return model
 
+
 def classify_mock(filename: str) -> dict:
-    """Intelligent mock classification based on file names."""
+    """Classify a filename using ordered, case-insensitive keyword rules."""
     name_lower = filename.lower()
-    
-    # Prohibited checks
-    if any(k in name_lower for k in ["weapon", "gun", "knife", "pistol", " kiếm", "dao", "sung"]):
-        return {
-            "primary_class": "weapon",
-            "category_name": "Sản phẩm cấm",
-            "category_slug": "prohibited",
-            "confidence": 0.95,
-            "is_prohibited": True,
-            "prohibited_reason": "Vũ khí/Dao kéo nguy hiểm (Phát hiện bởi AI)",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["drugs", "marijuana", "ecstasy", "cocaine", "cannabis", "ma tuy", "can sa"]):
-        return {
-            "primary_class": "drugs",
-            "category_name": "Sản phẩm cấm",
-            "category_slug": "prohibited",
-            "confidence": 0.92,
-            "is_prohibited": True,
-            "prohibited_reason": "Chất cấm/Chất gây nghiện (Phát hiện bởi AI)",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["alcohol", "wine", "beer", "liquor", "whiskey", "rượu", "bia"]):
-        return {
-            "primary_class": "alcohol",
-            "category_name": "Sản phẩm cấm",
-            "category_slug": "prohibited",
-            "confidence": 0.89,
-            "is_prohibited": True,
-            "prohibited_reason": "Đồ uống có cồn/Rượu bia (Phát hiện bởi AI)",
-            "mock": True,
-        }
+    matched_rule = DEFAULT_CATEGORY_RULE
 
-    # Category predictions
-    if any(k in name_lower for k in ["phone", "iphone", "samsung", "ipad", "laptop", "macbook", "computer", "keyboard", "mouse", "monitor", "display"]):
-        return {
-            "primary_class": "electronics",
-            "category_name": "Điện tử",
-            "category_slug": "dien-tu",
-            "confidence": 0.94,
-            "is_prohibited": False,
-            "prohibited_reason": "",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["shirt", "tshirt", "dress", "skirt", "pants", "jeans", "shoes", "jacket", "ao ", "quan ", "vay "]):
-        return {
-            "primary_class": "fashion",
-            "category_name": "Thời trang",
-            "category_slug": "thoi-trang",
-            "confidence": 0.88,
-            "is_prohibited": False,
-            "prohibited_reason": "",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["pot", "pan", "cooker", "blender", "vacuum", "fridge", "fan", "quat ", "noi ", "chao "]):
-        return {
-            "primary_class": "home_appliances",
-            "category_name": "Đồ gia dụng",
-            "category_slug": "do-gia-dung",
-            "confidence": 0.85,
-            "is_prohibited": False,
-            "prohibited_reason": "",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["book", "novel", "textbook", "dictionary", "sach ", "vo ", "truyen "]):
-        return {
-            "primary_class": "books",
-            "category_name": "Sách & Học liệu",
-            "category_slug": "sach-hoc-lieu",
-            "confidence": 0.91,
-            "is_prohibited": False,
-            "prohibited_reason": "",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["bike", "bicycle", "motorcycle", "helmet", "car", "xe ", "mu bao hiem"]):
-        return {
-            "primary_class": "vehicles",
-            "category_name": "Xe cộ & Phụ kiện",
-            "category_slug": "xe-co-phu-kien",
-            "confidence": 0.93,
-            "is_prohibited": False,
-            "prohibited_reason": "",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["toy", "scooter", "lego", "diaper", "stroller", "do choi", "bim "]):
-        return {
-            "primary_class": "baby",
-            "category_name": "Đồ trẻ em",
-            "category_slug": "do-tre-em",
-            "confidence": 0.87,
-            "is_prohibited": False,
-            "prohibited_reason": "",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["racket", "bat", "ball", "gym", "dumbbells", "yoga", "vot ", "tạ", "thảm"]):
-        return {
-            "primary_class": "sports",
-            "category_name": "Thể thao",
-            "category_slug": "the-thao",
-            "confidence": 0.86,
-            "is_prohibited": False,
-            "prohibited_reason": "",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["camera", "lens", "tripod", "may anh", "ong kinh"]):
-        return {
-            "primary_class": "photography",
-            "category_name": "Nhiếp ảnh",
-            "category_slug": "nhiep-anh",
-            "confidence": 0.92,
-            "is_prohibited": False,
-            "prohibited_reason": "",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["ps5", "nintendo", "xbox", "switch", "controller", "gaming", "game"]):
-        return {
-            "primary_class": "gaming",
-            "category_name": "Gaming",
-            "category_slug": "gaming",
-            "confidence": 0.90,
-            "is_prohibited": False,
-            "prohibited_reason": "",
-            "mock": True,
-        }
-    if any(k in name_lower for k in ["sofa", "chair", "table", "bed", "closet", "desk", "ghe ", "ban ", "giuong"]):
-        return {
-            "primary_class": "furniture",
-            "category_name": "Nội thất",
-            "category_slug": "noi-that",
-            "confidence": 0.89,
-            "is_prohibited": False,
-            "prohibited_reason": "",
-            "mock": True,
-        }
+    for rule in CATEGORY_RULES:
+        if any(keyword in name_lower for keyword in rule.keywords):
+            matched_rule = rule
+            break
 
-    # Default fallback
     return {
-        "primary_class": "other",
-        "category_name": "Điện tử",
-        "category_slug": "dien-tu",
-        "confidence": 0.60,
-        "is_prohibited": False,
-        "prohibited_reason": "",
+        "primary_class": matched_rule.primary_class,
+        "category_name": matched_rule.category_name,
+        "category_slug": matched_rule.category_slug,
+        "confidence": matched_rule.confidence,
+        "is_prohibited": bool(matched_rule.prohibited_reason),
+        "prohibited_reason": matched_rule.prohibited_reason,
         "mock": True,
     }
+
 
 @app.get("/health")
 async def health_check():
@@ -240,20 +234,25 @@ async def health_check():
         "confidence_threshold": CONFIDENCE_THRESHOLD,
     }
 
+
 @app.post("/classify")
 async def classify_image(file: UploadFile = File(...)):
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="File must be an image")
-    
-    contents = await file.read()
+
     m = get_model()
-    
+    filename = file.filename or ""
+
     if m == "mock":
-        res = classify_mock(file.filename)
+        res = classify_mock(filename)
         res["filename"] = file.filename
         return res
 
+    # These dependencies were validated by get_model(). Mock mode never needs them.
     import cv2
+    import numpy as np
+
+    contents = await file.read()
     nparr = np.frombuffer(contents, np.uint8)
     img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
     if img is None:
@@ -261,25 +260,20 @@ async def classify_image(file: UploadFile = File(...)):
 
     results = m(img, conf=0.25)
     detections = []
-    for r in results:
-        for box in r.boxes:
-            cls_id = int(box.cls[0])
-            conf = float(box.conf[0])
+    for result in results:
+        for box in result.boxes:
             detections.append({
-                "class_id": cls_id,
-                "confidence": conf,
+                "class_id": int(box.cls[0]),
+                "confidence": float(box.conf[0]),
             })
 
-    if not detections:
-        # Fall back to filename heuristic if nothing detected via YOLO
-        res = classify_mock(file.filename)
-        res["mock_fallback"] = True
-        return res
-
-    # Check for prohibited items first
-    prohibited_detections = [d for d in detections if d["class_id"] in PROHIBITED_CLASSES]
+    # Prohibited detections take priority over marketplace categories.
+    prohibited_detections = [
+        detection for detection in detections
+        if detection["class_id"] in PROHIBITED_CLASSES
+    ]
     if prohibited_detections:
-        primary = max(prohibited_detections, key=lambda x: x["confidence"])
+        primary = max(prohibited_detections, key=lambda item: item["confidence"])
         label_key, label_vi = PROHIBITED_CLASSES[primary["class_id"]]
         return {
             "primary_class": label_key,
@@ -291,10 +285,12 @@ async def classify_image(file: UploadFile = File(...)):
             "mock": False,
         }
 
-    # Match coco class to marketplace categories
-    valid_categories = [d for d in detections if d["class_id"] in COCO_TO_MARKETPLACE]
+    valid_categories = [
+        detection for detection in detections
+        if detection["class_id"] in COCO_TO_MARKETPLACE
+    ]
     if valid_categories:
-        primary = max(valid_categories, key=lambda x: x["confidence"])
+        primary = max(valid_categories, key=lambda item: item["confidence"])
         cat_name, cat_slug = COCO_TO_MARKETPLACE[primary["class_id"]]
         return {
             "primary_class": cat_slug,
@@ -306,7 +302,7 @@ async def classify_image(file: UploadFile = File(...)):
             "mock": False,
         }
 
-    # Fallback to filename heuristic if YOLO detections are not in our target mapping
-    res = classify_mock(file.filename)
+    # Preserve the existing fallback for empty or unmapped YOLO detections.
+    res = classify_mock(filename)
     res["mock_fallback"] = True
     return res
